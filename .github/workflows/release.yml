@@ -1,9 +1,12 @@
 # Release workflow of the PUBLIC releases repo Zelyutin-Releases/YanaImagine (source copy: scripts/releases-repo/ in the
 # private code repo; `node scripts/releases-repo/push.mjs` uploads it). It lives there and not in the code repo because
 # required reviewers ("Approve" with one tap) and Actions minutes are free only in public repos.
-# The code is checked out from the private repo with CODE_TOKEN (fine-grained PAT: that one repo, Contents read/write —
-# write for the version commit and tag). Both secrets sit in the "release" environment, released only after Danil approves.
-# Logs are public: nothing here prints code or secrets.
+# How it works and why — docs/DECISIONS.md #18. In short:
+#   source  — which commit of the code and which version come out (repo secret CODE_READ_TOKEN: read-only on the code);
+#   build   — both installers, with no key and no write access: it runs a lot of third-party code;
+#   publish — the "release" environment waits for the user's «Approve»: signs the builds, commits the version with its
+#             tag to the private code (CODE_TOKEN: read and write) and publishes the release.
+# The approval comes when the installers are already built. Logs are public: nothing here prints code or secrets.
 name: Релиз
 # The version is in the run's title (Actions list, GitHub app, the approval request); "what's new" goes to the release page.
 run-name: Релиз ${{ inputs.version || 'без номера' }}${{ (inputs.minor && ' · новые возможности') || '' }}
@@ -12,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Какая версия выйдет, например 0.3.4 (сборка остановится, если выйдет другая)
+        description: Какая версия выйдет, например 0.8.1 (сборка остановится, если выйдет другая)
         required: false
         type: string
       notes:
@@ -20,25 +23,55 @@ on:
         required: false
         type: string
       minor:
-        description: Новые возможности (0.1.x → 0.2.0), а не только исправления
+        description: Новые возможности (0.7.x → 0.8.0), а не только исправления
         required: false
         type: boolean
         default: false
 permissions:
-  contents: write # this repo's releases
+  contents: read
 concurrency: release
+env:
+  CODE_REPO: Zelyutin/YanaImagine
 jobs:
-  release:
-    name: Yana Imagine и Imagine Host ${{ inputs.version }}
+  source:
+    name: Версия ${{ inputs.version }}
     runs-on: ubuntu-latest
-    environment: release
-    timeout-minutes: 40
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      version: ${{ steps.pick.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: Zelyutin/YanaImagine
-          token: ${{ secrets.CODE_TOKEN }}
-          fetch-depth: 0
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
+          fetch-depth: 0 # tags: a taken number stops the release before the build, not after the approval
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26 }
+      - id: pick
+        env:
+          MINOR: ${{ (inputs.minor && '--minor') || '' }}
+          EXPECT: ${{ inputs.version }}
+        run: |
+          version=$(node scripts/release.mjs version $MINOR)
+          if [ -n "$EXPECT" ] && [ "$EXPECT" != "$version" ]; then echo "::error::this run is titled $EXPECT, but the next version is $version"; exit 1; fi
+          if [ -n "$(git tag -l "v$version")" ]; then echo "::error::tag v$version already exists"; exit 1; fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  build:
+    name: Сборка ${{ needs.source.outputs.version }}
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env: { WINEDEBUG: -all }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.CODE_READ_TOKEN }}
+          persist-credentials: false
       # electron-builder needs Wine on Linux: icon and version info in the .exe, and the NSIS uninstaller.
       - name: Wine
         run: |
@@ -51,17 +84,48 @@ jobs:
         with: { node-version: 26, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
-      - name: Build, sign, publish
+      - run: node scripts/release.mjs build --version ${{ needs.source.outputs.version }}
+      # Artifacts of a public repo are open to all: only the installers that come out in the release anyway
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: installers
+          path: |
+            dist/*/*-Setup-*.exe
+            dist/*/*-Setup-*.exe.blockmap
+            dist/yana/yana.yml
+            dist/host/host.yml
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    name: Yana Imagine и Imagine Host ${{ needs.source.outputs.version }}
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release in this repo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ env.CODE_REPO }}
+          ref: ${{ needs.source.outputs.sha }}
+          token: ${{ secrets.CODE_TOKEN }}
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with: { node-version: 26 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { path: '${{ runner.temp }}/release' }
+      # No pnpm install here: the job that holds the key and the write token runs only our script and Node
+      - name: Sign, tag, publish
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ inputs.notes }}
           MINOR: ${{ (inputs.minor && '--minor') || '' }}
-          EXPECT: ${{ inputs.version }}
-          WINEDEBUG: -all
+          EXPECT: ${{ needs.source.outputs.version }}
         run: |
           # The version commit and tag come from the bot: it is plain to see they are automatic.
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$NOTES" ]; then node scripts/release.mjs --publish $MINOR ${EXPECT:+--expect "$EXPECT"} --notes "$NOTES"
-          else node scripts/release.mjs --publish $MINOR ${EXPECT:+--expect "$EXPECT"}; fi
+          if [ -n "$NOTES" ]; then node scripts/release.mjs publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT" --notes="$NOTES"
+          else node scripts/release.mjs publish --from "$RUNNER_TEMP/release" $MINOR --expect "$EXPECT"; fi
