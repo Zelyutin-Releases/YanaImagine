@@ -62,9 +62,13 @@ jobs:
   build:
     name: Сборка ${{ needs.source.outputs.version }}
     needs: source
-    runs-on: ubuntu-latest
+    # Windows, not Linux with Wine: on 16.12 apt-get install wine hung at a mirror with no error in the Drydock release,
+    # which builds the same way; Windows minutes are free in a public repo, and the build takes as long.
+    runs-on: windows-latest
     timeout-minutes: 40
-    env: { WINEDEBUG: -all }
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -72,13 +76,6 @@ jobs:
           ref: ${{ needs.source.outputs.sha }}
           token: ${{ secrets.CODE_READ_TOKEN }}
           persist-credentials: false
-      # electron-builder needs Wine on Linux: icon and version info in the .exe, and the NSIS uninstaller.
-      - name: Wine
-        run: |
-          sudo dpkg --add-architecture i386
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends wine wine64 wine32:i386 > /dev/null
-          wine --version
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with: { node-version: 26, cache: pnpm }
