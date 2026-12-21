@@ -3,14 +3,15 @@
 # required reviewers ("Approve" with one tap) and Actions minutes are free only in public repos.
 # How it works and why — docs/DECISIONS.md #18. In short:
 #   source  — which commit of the code and which version come out (repo secret CODE_READ_TOKEN: read-only on the code);
-#   build   — both installers, with no key and no write access: it runs a lot of third-party code;
+#   build   — tests, a start of both apps (pnpm smoke) and both installers, with no key and no write access: it runs a
+#             lot of third-party code;
 #   publish — the "release" environment waits for the user's «Approve»: signs the builds, commits the version with its
 #             tag to the private code (CODE_TOKEN: read and write) and publishes the release.
 # The approval comes when the installers are already built. Logs are public: nothing here prints code or secrets.
 name: Релиз
 # The version is in the run's title (Actions list, GitHub app, the approval request); "what's new" goes to the release page.
 run-name: Релиз ${{ inputs.version || 'без номера' }}${{ (inputs.minor && ' · новые возможности') || '' }}
-# Trial builds (no secrets, no approval) run in the code repo: .github/workflows/installers.yml.
+# To try the installers without a release, run this and do not approve the publish (or build them locally).
 on:
   workflow_dispatch:
     inputs:
@@ -81,6 +82,9 @@ jobs:
         with: { node-version: 26, cache: pnpm }
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
+      # Starts both built apps on a clean profile: an error in a window stops the release (0.8.0 went out with a black
+      # window). It prints only its steps and the window's error text, nothing of the code or the environment
+      - run: pnpm smoke
       - run: node scripts/release.mjs build --version ${{ needs.source.outputs.version }}
       # Artifacts of a public repo are open to all: only the installers that come out in the release anyway
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
